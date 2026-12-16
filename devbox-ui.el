@@ -454,14 +454,16 @@ Automatically hidden while a Transient menu is open."
           (devbox-ui--set-mark id nil))
         (devbox-ui--redraw-marks)
         (message "Removing %d package(s) in background..." (length to-rm))
-        (devbox-backend-run-async
-         args devbox-ui--root "*devbox-output*"
-         (lambda (_code _buf)
-           (devbox-env-clear-cache)
-           (when-let* ((buf (get-buffer devbox-ui-buffer-name)))
-             (with-current-buffer buf
-               (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))
-           (message "Removed %d package(s)" (length to-rm))))))))
+        (let ((dash (current-buffer))
+              (out-buf (format "*devbox-output:%s*" (devbox-ui--project-tag))))
+          (devbox-backend-run-async
+           args devbox-ui--root out-buf
+           (lambda (_code _buf)
+             (devbox-env-clear-cache)
+             (when (buffer-live-p dash)
+               (with-current-buffer dash
+                 (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))
+             (message "Removed %d package(s)" (length to-rm)))))))))
 
 ;;;; Actions
 
@@ -472,26 +474,32 @@ Automatically hidden while a Transient menu is open."
     (user-error "Package name cannot be empty"))
   (let ((args (if (eq devbox-ui--view 'global)
                   (list "global" "add" pkg)
-                (list "add" pkg))))
+                (list "add" pkg)))
+        (dash (current-buffer))
+        (out-buf (format "*devbox-output:%s*" (devbox-ui--project-tag))))
     (devbox-backend-run-async
-     args devbox-ui--root "*devbox-output*"
+     args devbox-ui--root out-buf
      (lambda (_code _buf)
        (devbox-env-clear-cache)
-       (when-let* ((buf (get-buffer devbox-ui-buffer-name)))
-         (with-current-buffer buf (devbox-ui-refresh)))))
-    (pop-to-buffer "*devbox-output*")))
+       (when (buffer-live-p dash)
+         (with-current-buffer dash
+           (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))))
+    (pop-to-buffer out-buf)))
 
 (defun devbox-ui-update-packages ()
   "Run `devbox update' (or `devbox global update' on Global view)."
   (interactive)
-  (let ((args (if (eq devbox-ui--view 'global) '("global" "update") '("update"))))
+  (let ((args (if (eq devbox-ui--view 'global) '("global" "update") '("update")))
+        (dash (current-buffer))
+        (out-buf (format "*devbox-output:%s*" (devbox-ui--project-tag))))
     (devbox-backend-run-async
-     args devbox-ui--root "*devbox-output*"
+     args devbox-ui--root out-buf
      (lambda (_code _buf)
        (devbox-env-clear-cache)
-       (when-let* ((buf (get-buffer devbox-ui-buffer-name)))
-         (with-current-buffer buf (devbox-ui-refresh)))))
-    (pop-to-buffer "*devbox-output*")))
+       (when (buffer-live-p dash)
+         (with-current-buffer dash
+           (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))))
+    (pop-to-buffer out-buf)))
 
 (defun devbox-ui-search-package (query)
   "Search Nix packages matching QUERY via `devbox search'."
@@ -541,7 +549,7 @@ Automatically hidden while a Transient menu is open."
          (chosen (or script-name
                      (and (eq devbox-ui--view 'scripts) (tabulated-list-get-id))
                      (completing-read "Run devbox script: " table nil nil)))
-         (buf-name (format "*devbox-run:%s*" chosen)))
+         (buf-name (format "*devbox-run:%s:%s*" (devbox-ui--project-tag root) chosen)))
     (devbox-backend-run-async (list "run" chosen) root buf-name)
     (pop-to-buffer buf-name)))
 
@@ -577,38 +585,44 @@ Automatically hidden while a Transient menu is open."
                               (concat command "\n"))))))
 
 (defun devbox-ui-open-shell ()
-  "Open an interactive `devbox shell' terminal."
+  "Open an interactive `devbox shell' terminal scoped to the current project."
   (interactive)
   (devbox-ui--open-terminal-command
-   (format "%s shell" (shell-quote-argument devbox-executable)) "*devbox-shell*"))
+   (format "%s shell" (shell-quote-argument devbox-executable))
+   (format "*devbox-shell:%s*" (devbox-ui--project-tag))))
 
 (defun devbox-ui-services-up-background ()
   "Start all Devbox services in background (`devbox services up -b')."
   (interactive)
-  (let ((root (or devbox-ui--root (devbox-backend-find-root default-directory))))
+  (let ((root (or devbox-ui--root (devbox-backend-find-root default-directory)))
+        (dash (current-buffer)))
     (devbox-backend-run-async
-     '("services" "up" "-b") root "*devbox-services*"
+     '("services" "up" "-b") root (format "*devbox-services:%s*" (devbox-ui--project-tag root))
      (lambda (_code _buf)
-       (when-let* ((buf (get-buffer devbox-ui-buffer-name)))
-         (with-current-buffer buf (devbox-ui-refresh)))))
+       (when (buffer-live-p dash)
+         (with-current-buffer dash
+           (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))))
     (message "Starting Devbox services in background...")))
 
 (defun devbox-ui-services-attach ()
   "Attach to the running `process-compose' TUI (`devbox services attach')."
   (interactive)
   (devbox-ui--open-terminal-command
-   (format "%s services attach" (shell-quote-argument devbox-executable)) "*devbox-services-tui*"))
+   (format "%s services attach" (shell-quote-argument devbox-executable))
+   (format "*devbox-services-tui:%s*" (devbox-ui--project-tag))))
 
 (defun devbox-ui-service-action (action &optional service)
   "Run `devbox services ACTION [SERVICE]'."
   (let* ((root (or devbox-ui--root (devbox-backend-find-root default-directory)))
          (svc (or service (and (eq devbox-ui--view 'services) (tabulated-list-get-id))))
+         (dash (current-buffer))
          (args (append (list "services" action) (when svc (list svc)))))
     (devbox-backend-run-async
-     args root "*devbox-services*"
+     args root (format "*devbox-services:%s*" (devbox-ui--project-tag root))
      (lambda (_code _buf)
-       (when-let* ((buf (get-buffer devbox-ui-buffer-name)))
-         (with-current-buffer buf (devbox-ui-refresh)))))
+       (when (buffer-live-p dash)
+         (with-current-buffer dash
+           (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))))
     (message "Running `devbox %s'..." (mapconcat #'identity args " "))))
 
 (defun devbox-ui-service-start ()
@@ -725,11 +739,22 @@ loaded, optionally offer to open `devsy-up-transient'."
   (setq tabulated-list-padding 2)
   (hl-line-mode 1))
 
+(defun devbox-ui--project-tag (&optional root)
+  "Return a short display tag for Devbox project ROOT."
+  (let ((dir (or root devbox-ui--root (devbox-backend-find-root default-directory) default-directory)))
+    (file-name-nondirectory (directory-file-name (expand-file-name dir)))))
+
+(defun devbox-ui--buffer-name-for-root (root)
+  "Return dedicated dashboard buffer name `*devbox:<project>*' for ROOT."
+  (format "*devbox:%s*" (devbox-ui--project-tag root)))
+
 (defun devbox-ui--ensure-buffer (&optional dir)
-  "Return the `*devbox*' dashboard buffer bound to project at DIR."
+  "Return a dedicated `*devbox:<project>*' dashboard buffer for DIR.
+Multiple Devbox projects can stay open concurrently without clobbering
+each other's state or output buffers."
   (let* ((root (or (devbox-backend-find-root dir)
                    (file-name-as-directory (expand-file-name (or dir default-directory)))))
-         (buf (get-buffer-create devbox-ui-buffer-name)))
+         (buf (get-buffer-create (devbox-ui--buffer-name-for-root root))))
     (with-current-buffer buf
       (unless (derived-mode-p 'devbox-mode)
         (devbox-mode))

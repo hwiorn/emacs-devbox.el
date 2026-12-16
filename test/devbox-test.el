@@ -198,5 +198,36 @@
             (should (= (length tabulated-list-entries) 2)))
         (when (buffer-live-p buf) (kill-buffer buf))))))
 
+(ert-deftest devbox-test-multi-project-dashboard-and-env-isolation ()
+  "Verify two concurrent Devbox projects keep independent dashboards and envs."
+  (let ((dir-a (make-temp-file "devbox-proj-a-" t))
+        (dir-b (make-temp-file "devbox-proj-b-" t)))
+    (unwind-protect
+        (let ((buf-a (devbox-ui--ensure-buffer dir-a))
+              (buf-b (devbox-ui--ensure-buffer dir-b)))
+          (unwind-protect
+              (progn
+                (should-not (eq buf-a buf-b))
+                (should (equal (buffer-local-value 'devbox-ui--root buf-a)
+                               (file-name-as-directory dir-a)))
+                (should (equal (buffer-local-value 'devbox-ui--root buf-b)
+                               (file-name-as-directory dir-b)))
+                (with-current-buffer buf-a
+                  (devbox-env--apply-pairs '(("PROJ_TAG" . "A") ("PATH" . "/nix/a/bin:/usr/bin"))))
+                (with-current-buffer buf-b
+                  (devbox-env--apply-pairs '(("PROJ_TAG" . "B") ("PATH" . "/nix/b/bin:/usr/bin"))))
+                (with-current-buffer buf-a
+                  (should (equal (getenv "PROJ_TAG") "A"))
+                  (should (member "/nix/a/bin" exec-path))
+                  (should-not (member "/nix/b/bin" exec-path)))
+                (with-current-buffer buf-b
+                  (should (equal (getenv "PROJ_TAG") "B"))
+                  (should (member "/nix/b/bin" exec-path))
+                  (should-not (member "/nix/a/bin" exec-path))))
+            (when (buffer-live-p buf-a) (kill-buffer buf-a))
+            (when (buffer-live-p buf-b) (kill-buffer buf-b))))
+      (delete-directory dir-a t)
+      (delete-directory dir-b t))))
+
 (provide 'devbox-test)
 ;;; devbox-test.el ends here
