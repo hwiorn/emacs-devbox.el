@@ -77,6 +77,8 @@
     "R" #'devbox-ui-service-restart
     "m" #'devbox-ui-mark
     "d" #'devbox-ui-flag-delete
+    (kbd "M-u") #'devbox-ui-unmark
+    (kbd "M-U") #'devbox-ui-unmark-all
     "x" #'devbox-ui-execute-marked
     "1" #'devbox-ui-view-packages
     "2" #'devbox-ui-view-scripts
