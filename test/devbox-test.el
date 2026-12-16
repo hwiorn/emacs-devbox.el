@@ -148,5 +148,33 @@
     (should (eq (alist-get 'category (cdr meta)) 'devbox-script))
     (should (functionp (alist-get 'annotation-function (cdr meta))))))
 
+(ert-deftest devbox-test-sync-timeout-prevents-freeze ()
+  "Verify `devbox-backend-run-sync' aborts stalled commands after timeout."
+  (let ((devbox-executable "sleep")
+        (start (float-time)))
+    (should-error
+     (devbox-backend-run-sync '("5") nil nil 0.2)
+     :type 'user-error)
+    (should (< (- (float-time) start) 2.0))))
+
+(ert-deftest devbox-test-async-env-apply-nonblocking ()
+  "Verify `devbox-env-apply-async' applies env asynchronously to project buffers."
+  (let ((tmp (make-temp-file "devbox-async-" t)))
+    (unwind-protect
+        (progn
+          (with-temp-file (expand-file-name "devbox.json" tmp)
+            (insert devbox-test--sample-json))
+          (devbox-env-clear-cache)
+          (cl-letf (((symbol-function 'devbox-backend-run-async-capture)
+                     (lambda (_args _dir cb)
+                       (funcall cb 0 "export APP_ASYNC=\"yes\"\nexport PATH=\"/nix/demo/bin:/usr/bin\"\n" ""))))
+            (with-temp-buffer
+              (setq default-directory (file-name-as-directory tmp))
+              (setq devbox-env-mode t)
+              (devbox-env-apply-async t)
+              (should (equal (getenv "APP_ASYNC") "yes"))
+              (should (member "/nix/demo/bin" exec-path)))))
+      (delete-directory tmp t))))
+
 (provide 'devbox-test)
 ;;; devbox-test.el ends here

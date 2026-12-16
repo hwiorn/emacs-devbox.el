@@ -38,6 +38,12 @@ Only activates when `devsy' is installed and loaded."
   :type 'boolean
   :group 'devbox)
 
+(defcustom devbox-sync-timeout 5.0
+  "Maximum seconds to wait for synchronous `devbox' CLI calls before aborting.
+Prevents Emacs UI freezes when Nix evaluation or network access stalls."
+  :type 'number
+  :group 'devbox)
+
 ;;;; Data Structures
 
 (cl-defstruct (devbox-package (:copier nil))
@@ -155,32 +161,83 @@ Only activates when `devsy' is installed and loaded."
                       (t "")))))
        scripts))))
 
-;;;; Process Execution
+;;;; Process Execution (Timeout-Guarded Sync & Non-Blocking Async)
 
-(defun devbox-backend-run-sync (args &optional dir allow-fail)
+(defun devbox-backend-run-sync (args &optional dir allow-fail timeout)
   "Run `devbox' synchronously with ARGS in DIR and return stdout.
-If ALLOW-FAIL is nil and exit status is non-zero, signal `user-error'."
+Aborts after TIMEOUT seconds (default `devbox-sync-timeout') to prevent
+Emacs UI freezes.  If ALLOW-FAIL is nil and the command fails or times
+out, signal `user-error'."
+  (let* ((default-directory (or (and dir (file-name-as-directory (expand-file-name dir)))
+                                default-directory))
+         (limit (or timeout devbox-sync-timeout))
+         (out-buf (generate-new-buffer " *devbox-sync-out*"))
+         (err-buf (generate-new-buffer " *devbox-sync-err*"))
+         (timed-out nil)
+         (proc nil))
+    (unwind-protect
+        (progn
+          (setq proc
+                (make-process
+                 :name "devbox-sync"
+                 :buffer out-buf
+                 :stderr err-buf
+                 :command (cons devbox-executable args)
+                 :connection-type 'pipe
+                 :noquery t))
+          (let ((deadline (+ (float-time) limit)))
+            (while (and (process-live-p proc) (< (float-time) deadline))
+              (accept-process-output proc 0.05)))
+          (when (process-live-p proc)
+            (setq timed-out t)
+            (delete-process proc))
+          (let ((status (and (not timed-out) (process-exit-status proc)))
+                (stdout (with-current-buffer out-buf (buffer-string)))
+                (stderr (string-trim (with-current-buffer err-buf (buffer-string)))))
+            (cond
+             ((and (not timed-out) (integerp status) (zerop status))
+              stdout)
+             (allow-fail nil)
+             (timed-out
+              (user-error "%s timed out after %.1fs: %s"
+                          devbox-executable limit (mapconcat #'identity args " ")))
+             (t
+              (user-error "%s failed (exit %s): %s"
+                          devbox-executable status
+                          (if (string-empty-p stderr) (string-trim stdout) stderr))))))
+      (when (and proc (process-live-p proc))
+        (delete-process proc))
+      (when (buffer-live-p out-buf) (kill-buffer out-buf))
+      (when (buffer-live-p err-buf) (kill-buffer err-buf)))))
+
+(defun devbox-backend-run-async-capture (args dir callback)
+  "Run `devbox' asynchronously with ARGS in DIR and invoke CALLBACK.
+CALLBACK receives `(EXIT-CODE STDOUT STDERR)'.  Never blocks the UI."
   (let ((default-directory (or (and dir (file-name-as-directory (expand-file-name dir)))
                                default-directory))
-        (stderr-file (make-temp-file "devbox-stderr-")))
-    (unwind-protect
-        (with-temp-buffer
-          (let ((status (apply #'call-process devbox-executable nil (list t stderr-file) nil args)))
-            (if (and (integerp status) (zerop status))
-                (buffer-string)
-              (let ((err (string-trim
-                          (with-temp-buffer
-                            (insert-file-contents stderr-file)
-                            (buffer-string)))))
-                (if allow-fail
-                    nil
-                  (user-error "%s failed (exit %s): %s"
-                              devbox-executable status
-                              (if (string-empty-p err)
-                                  (string-trim (buffer-string))
-                                err)))))))
-      (when (file-exists-p stderr-file)
-        (delete-file stderr-file)))))
+        (out-buf (generate-new-buffer " *devbox-async-out*"))
+        (err-buf (generate-new-buffer " *devbox-async-err*")))
+    (make-process
+     :name "devbox-async"
+     :buffer out-buf
+     :stderr err-buf
+     :command (cons devbox-executable args)
+     :connection-type 'pipe
+     :noquery t
+     :sentinel
+     (lambda (proc _event)
+       (when (memq (process-status proc) '(exit signal))
+         (let ((code (process-exit-status proc))
+               (stdout (if (buffer-live-p out-buf)
+                           (with-current-buffer out-buf (buffer-string))
+                         ""))
+               (stderr (if (buffer-live-p err-buf)
+                           (with-current-buffer err-buf (buffer-string))
+                         "")))
+           (when (buffer-live-p out-buf) (kill-buffer out-buf))
+           (when (buffer-live-p err-buf) (kill-buffer err-buf))
+           (when callback
+             (funcall callback code stdout stderr))))))))
 
 (defun devbox-backend-run-async (args &optional dir buffer-name callback)
   "Run `devbox' asynchronously with ARGS in DIR inside BUFFER-NAME.
@@ -193,7 +250,12 @@ When CALLBACK is non-nil, call `(funcall CALLBACK exit-status buffer)' on exit."
         (goto-char (point-max))
         (unless (bobp) (insert "\n"))
         (insert (format "$ %s %s\n" devbox-executable (mapconcat #'identity args " ")))))
-    (let ((proc (apply #'start-process "devbox" buf devbox-executable args)))
+    (let ((proc (make-process
+                 :name "devbox"
+                 :buffer buf
+                 :command (cons devbox-executable args)
+                 :connection-type 'pipe
+                 :noquery t)))
       (set-process-sentinel
        proc
        (lambda (process _event)

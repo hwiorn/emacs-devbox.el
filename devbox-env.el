@@ -30,6 +30,12 @@
   :type 'integer
   :group 'devbox)
 
+(defcustom devbox-env-async t
+  "Non-nil means `devbox-env-mode' evaluates `devbox shellenv' asynchronously.
+Prevents Emacs UI freezes when opening files in cold Devbox projects."
+  :type 'boolean
+  :group 'devbox)
+
 ;;;; Cache & Parser
 
 (defvar devbox-env--cache (make-hash-table :test 'equal)
@@ -99,16 +105,61 @@ When FORCE is non-nil, bypass `devbox-env--cache'."
                   (append (split-string path-val path-separator t)
                           (list exec-directory))))))
 
+(defvar devbox-env--inflight (make-hash-table :test 'equal)
+  "Tracks in-flight async `devbox shellenv' requests per project root.")
+
+(defvar devbox-env-mode)
+
+(defun devbox-env--apply-to-project-buffers (root pairs)
+  "Apply PAIRS to all live buffers under Devbox project ROOT."
+  (dolist (buf (buffer-list))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (and devbox-env-mode
+                   default-directory
+                   (string-prefix-p root (expand-file-name default-directory)))
+          (devbox-env--apply-pairs pairs)
+          (setq devbox-env--active-root root))))))
+
+(defun devbox-env-apply-async (&optional force)
+  "Apply the current project's Devbox environment asynchronously.
+Uses cached pairs immediately when fresh; otherwise fetches `devbox
+shellenv' in the background without blocking `find-file'.  With prefix
+arg FORCE, bypass the cache."
+  (interactive "P")
+  (when-let* ((root (devbox-backend-find-root default-directory)))
+    (let* ((cached (and (not force) (gethash root devbox-env--cache)))
+           (fresh (and cached (< (- (float-time) (car cached)) devbox-env-cache-ttl))))
+      (if fresh
+          (progn
+            (devbox-env--apply-pairs (cdr cached))
+            (setq devbox-env--active-root root))
+        (unless (gethash root devbox-env--inflight)
+          (puthash root t devbox-env--inflight)
+          (let ((args (append (list "shellenv" "--config" root "--environment" devbox-environment)
+                              (when devbox-env-pure (list "--pure")))))
+            (devbox-backend-run-async-capture
+             args root
+             (lambda (code stdout _stderr)
+               (remhash root devbox-env--inflight)
+               (when (zerop code)
+                 (let ((pairs (devbox-env-parse-shellenv stdout)))
+                   (when pairs
+                     (puthash root (cons (float-time) pairs) devbox-env--cache)
+                     (devbox-env--apply-to-project-buffers root pairs))))))))))))
+
 ;;;###autoload
 (defun devbox-env-apply (&optional force)
   "Apply the current project's Devbox environment buffer-locally.
 With prefix arg FORCE, bypass the shellenv cache."
   (interactive "P")
-  (when-let* ((root (devbox-backend-find-root default-directory))
-              (pairs (devbox-env-fetch-pairs root force)))
-    (devbox-env--apply-pairs pairs)
-    (setq devbox-env--active-root root)
-    (message "Applied Devbox environment from %s" root)))
+  (if devbox-env-async
+      (devbox-env-apply-async force)
+    (when-let* ((root (devbox-backend-find-root default-directory))
+                (pairs (devbox-env-fetch-pairs root force)))
+      (devbox-env--apply-pairs pairs)
+      (setq devbox-env--active-root root)
+      (message "Applied Devbox environment from %s" root))))
 
 (defun devbox-env-reset ()
   "Restore default `process-environment' and `exec-path' in current buffer."
