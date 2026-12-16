@@ -176,5 +176,12 @@
               (should (member "/nix/demo/bin" exec-path)))))
       (delete-directory tmp t))))
 
+(ert-deftest devbox-test-sync-output-has-no-sentinel-noise ()
+  "Verify `devbox-backend-run-sync' returns clean stdout without sentinel text."
+  (let* ((devbox-executable "sh")
+         (out (devbox-backend-run-sync '("-c" "printf 'export FOO=bar\\n'") nil nil 2.0)))
+    (should (equal out "export FOO=bar\n"))
+    (should (equal (alist-get "FOO" (devbox-env-parse-shellenv out) nil nil #'string=) "bar"))))
+
 (provide 'devbox-test)
 ;;; devbox-test.el ends here

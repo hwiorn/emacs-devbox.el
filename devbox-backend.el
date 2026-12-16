@@ -184,6 +184,7 @@ out, signal `user-error'."
                  :stderr err-buf
                  :command (cons devbox-executable args)
                  :connection-type 'pipe
+                 :sentinel #'ignore
                  :noquery t))
           (let ((deadline (+ (float-time) limit)))
             (while (and (process-live-p proc) (< (float-time) deadline))
@@ -191,6 +192,8 @@ out, signal `user-error'."
           (when (process-live-p proc)
             (setq timed-out t)
             (delete-process proc))
+          (unless timed-out
+            (while (accept-process-output proc 0.01)))
           (let ((status (and (not timed-out) (process-exit-status proc)))
                 (stdout (with-current-buffer out-buf (buffer-string)))
                 (stderr (string-trim (with-current-buffer err-buf (buffer-string)))))
