@@ -220,27 +220,34 @@ CALLBACK receives `(EXIT-CODE STDOUT STDERR)'.  Never blocks the UI."
                                default-directory))
         (out-buf (generate-new-buffer " *devbox-async-out*"))
         (err-buf (generate-new-buffer " *devbox-async-err*")))
-    (make-process
-     :name "devbox-async"
-     :buffer out-buf
-     :stderr err-buf
-     :command (cons devbox-executable args)
-     :connection-type 'pipe
-     :noquery t
-     :sentinel
-     (lambda (proc _event)
-       (when (memq (process-status proc) '(exit signal))
-         (let ((code (process-exit-status proc))
-               (stdout (if (buffer-live-p out-buf)
-                           (with-current-buffer out-buf (buffer-string))
-                         ""))
-               (stderr (if (buffer-live-p err-buf)
-                           (with-current-buffer err-buf (buffer-string))
-                         "")))
-           (when (buffer-live-p out-buf) (kill-buffer out-buf))
-           (when (buffer-live-p err-buf) (kill-buffer err-buf))
-           (when callback
-             (funcall callback code stdout stderr))))))))
+    (condition-case err
+        (make-process
+         :name "devbox-async"
+         :buffer out-buf
+         :stderr err-buf
+         :command (cons devbox-executable args)
+         :connection-type 'pipe
+         :noquery t
+         :sentinel
+         (lambda (proc _event)
+           (when (memq (process-status proc) '(exit signal))
+             (let ((code (process-exit-status proc))
+                   (stdout (if (buffer-live-p out-buf)
+                               (with-current-buffer out-buf (buffer-string))
+                             ""))
+                   (stderr (if (buffer-live-p err-buf)
+                               (with-current-buffer err-buf (buffer-string))
+                             "")))
+               (when (buffer-live-p out-buf) (kill-buffer out-buf))
+               (when (buffer-live-p err-buf) (kill-buffer err-buf))
+               (when callback
+                 (funcall callback code stdout stderr))))))
+      (error
+       (when (buffer-live-p out-buf) (kill-buffer out-buf))
+       (when (buffer-live-p err-buf) (kill-buffer err-buf))
+       (when callback
+         (funcall callback -1 "" (error-message-string err)))
+       nil))))
 
 (defun devbox-backend-run-async (args &optional dir buffer-name callback)
   "Run `devbox' asynchronously with ARGS in DIR inside BUFFER-NAME.

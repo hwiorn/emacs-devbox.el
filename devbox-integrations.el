@@ -97,24 +97,40 @@
   (devbox-ui-run-script name))
 
 (defun devbox-embark-remove-package (spec)
-  "Embark action: remove Devbox package SPEC after confirmation."
+  "Embark action: remove Devbox package SPEC asynchronously after confirmation."
   (interactive "sPackage: ")
   (when (yes-or-no-p (format "Remove package `%s'? " spec))
-    (devbox-backend-run-sync (list "rm" spec) (devbox-backend-find-root default-directory))
-    (devbox-env-clear-cache)
-    (message "Removed package `%s'" spec)))
+    (let* ((root (or (devbox-backend-find-root default-directory) default-directory))
+           (out-buf (format "*devbox-output:%s*" (devbox-ui--project-tag root))))
+      (devbox-backend-run-async
+       (list "rm" spec) root out-buf
+       (lambda (code _buf)
+         (devbox-env-clear-cache)
+         (if (zerop code)
+             (message "Removed package `%s'" spec)
+           (message "Failed to remove `%s' (exit %d); see %s" spec code out-buf))))
+      (message "Removing package `%s' in background..." spec))))
 
 (defun devbox-embark-update-package (spec)
-  "Embark action: update Devbox package SPEC."
+  "Embark action: update Devbox package SPEC asynchronously."
   (interactive "sPackage: ")
-  (devbox-backend-run-async (list "update" spec) (devbox-backend-find-root default-directory))
-  (message "Updating package `%s'..." spec))
+  (let* ((root (or (devbox-backend-find-root default-directory) default-directory))
+         (out-buf (format "*devbox-output:%s*" (devbox-ui--project-tag root))))
+    (devbox-backend-run-async
+     (list "update" spec) root out-buf
+     (lambda (code _buf)
+       (devbox-env-clear-cache)
+       (if (zerop code)
+           (message "Updated package `%s'" spec)
+         (message "Failed to update `%s' (exit %d); see %s" spec code out-buf))))
+    (message "Updating package `%s' in background..." spec)))
 
 (defun devbox-embark-package-info (spec)
   "Embark action: display `devbox info' for SPEC."
   (interactive "sPackage: ")
-  (let ((out (devbox-backend-run-sync (list "info" spec)))
-        (buf (get-buffer-create (format "*devbox-info:%s*" spec))))
+  (let* ((root (or (devbox-backend-find-root default-directory) default-directory))
+         (out (devbox-backend-run-sync (list "info" spec) root))
+         (buf (get-buffer-create (format "*devbox-info:%s*" spec))))
     (with-current-buffer buf
       (let ((inhibit-read-only t))
         (erase-buffer)

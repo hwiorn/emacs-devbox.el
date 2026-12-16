@@ -77,9 +77,6 @@ Automatically hidden while a Transient menu is open."
 
 ;;;; Buffer-Local State
 
-(defconst devbox-ui-buffer-name "*devbox*"
-  "Name of the main devbox dashboard buffer.")
-
 (defvar-local devbox-ui--root nil
   "Devbox project root directory for this dashboard buffer.")
 
@@ -458,12 +455,14 @@ Automatically hidden while a Transient menu is open."
               (out-buf (format "*devbox-output:%s*" (devbox-ui--project-tag))))
           (devbox-backend-run-async
            args devbox-ui--root out-buf
-           (lambda (_code _buf)
+           (lambda (code _buf)
              (devbox-env-clear-cache)
              (when (buffer-live-p dash)
                (with-current-buffer dash
                  (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))
-             (message "Removed %d package(s)" (length to-rm)))))))))
+             (if (zerop code)
+                 (message "Removed %d package(s)" (length to-rm))
+               (message "Package removal failed (exit %d); see %s" code out-buf)))))))))
 
 ;;;; Actions
 
@@ -479,11 +478,14 @@ Automatically hidden while a Transient menu is open."
         (out-buf (format "*devbox-output:%s*" (devbox-ui--project-tag))))
     (devbox-backend-run-async
      args devbox-ui--root out-buf
-     (lambda (_code _buf)
+     (lambda (code _buf)
        (devbox-env-clear-cache)
        (when (buffer-live-p dash)
          (with-current-buffer dash
-           (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))))
+           (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))
+       (if (zerop code)
+           (message "Added package `%s'" pkg)
+         (message "Failed to add `%s' (exit %d); see %s" pkg code out-buf))))
     (pop-to-buffer out-buf)))
 
 (defun devbox-ui-update-packages ()
@@ -494,11 +496,14 @@ Automatically hidden while a Transient menu is open."
         (out-buf (format "*devbox-output:%s*" (devbox-ui--project-tag))))
     (devbox-backend-run-async
      args devbox-ui--root out-buf
-     (lambda (_code _buf)
+     (lambda (code _buf)
        (devbox-env-clear-cache)
        (when (buffer-live-p dash)
          (with-current-buffer dash
-           (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))))
+           (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))
+       (if (zerop code)
+           (message "Updated Devbox packages")
+         (message "Package update failed (exit %d); see %s" code out-buf))))
     (pop-to-buffer out-buf)))
 
 (defun devbox-ui-search-package (query)
@@ -560,6 +565,7 @@ Automatically hidden while a Transient menu is open."
     (find-file file)))
 
 (defvar vterm-shell)
+(defvar eat-buffer-name)
 
 (defun devbox-ui--open-terminal-command (command buf-name)
   "Launch COMMAND inside a terminal buffer BUF-NAME using `devbox-shell-backend'."
@@ -577,7 +583,8 @@ Automatically hidden while a Transient menu is open."
                     (funcall #'vterm buf-name))
                 (user-error "Package `vterm' is not installed")))
       ('eat (if (fboundp 'eat)
-                (funcall #'eat command)
+                (let ((eat-buffer-name buf-name))
+                  (funcall #'eat command))
               (user-error "Package `eat' is not installed")))
       (_ (ansi-term (or (executable-find "sh") "/bin/sh")
                     (string-trim buf-name "\\*" "\\*"))
@@ -594,14 +601,17 @@ Automatically hidden while a Transient menu is open."
 (defun devbox-ui-services-up-background ()
   "Start all Devbox services in background (`devbox services up -b')."
   (interactive)
-  (let ((root (or devbox-ui--root (devbox-backend-find-root default-directory)))
-        (dash (current-buffer)))
+  (let* ((root (or devbox-ui--root (devbox-backend-find-root default-directory)))
+         (dash (current-buffer))
+         (out-buf (format "*devbox-services:%s*" (devbox-ui--project-tag root))))
     (devbox-backend-run-async
-     '("services" "up" "-b") root (format "*devbox-services:%s*" (devbox-ui--project-tag root))
-     (lambda (_code _buf)
+     '("services" "up" "-b") root out-buf
+     (lambda (code _buf)
        (when (buffer-live-p dash)
          (with-current-buffer dash
-           (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))))
+           (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))
+       (unless (zerop code)
+         (message "Devbox services up failed (exit %d); see %s" code out-buf))))
     (message "Starting Devbox services in background...")))
 
 (defun devbox-ui-services-attach ()
@@ -616,13 +626,16 @@ Automatically hidden while a Transient menu is open."
   (let* ((root (or devbox-ui--root (devbox-backend-find-root default-directory)))
          (svc (or service (and (eq devbox-ui--view 'services) (tabulated-list-get-id))))
          (dash (current-buffer))
+         (out-buf (format "*devbox-services:%s*" (devbox-ui--project-tag root)))
          (args (append (list "services" action) (when svc (list svc)))))
     (devbox-backend-run-async
-     args root (format "*devbox-services:%s*" (devbox-ui--project-tag root))
-     (lambda (_code _buf)
+     args root out-buf
+     (lambda (code _buf)
        (when (buffer-live-p dash)
          (with-current-buffer dash
-           (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))))
+           (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))
+       (unless (zerop code)
+         (message "Devbox service %s failed (exit %d); see %s" action code out-buf))))
     (message "Running `devbox %s'..." (mapconcat #'identity args " "))))
 
 (defun devbox-ui-service-start ()
@@ -740,9 +753,16 @@ loaded, optionally offer to open `devsy-up-transient'."
   (hl-line-mode 1))
 
 (defun devbox-ui--project-tag (&optional root)
-  "Return a short display tag for Devbox project ROOT."
-  (let ((dir (or root devbox-ui--root (devbox-backend-find-root default-directory) default-directory)))
-    (file-name-nondirectory (directory-file-name (expand-file-name dir)))))
+  "Return a collision-resistant `parent/name' tag for Devbox project ROOT."
+  (let* ((dir (directory-file-name
+               (expand-file-name
+                (or root devbox-ui--root (devbox-backend-find-root default-directory) default-directory))))
+         (name (file-name-nondirectory dir))
+         (parent-dir (directory-file-name (or (file-name-directory dir) "")))
+         (parent (file-name-nondirectory parent-dir)))
+    (if (and parent (not (string-empty-p parent)))
+        (format "%s/%s" parent name)
+      name)))
 
 (defun devbox-ui--buffer-name-for-root (root)
   "Return dedicated dashboard buffer name `*devbox:<project>*' for ROOT."
