@@ -11,7 +11,7 @@
 ;; - Pinned top header-line with view tabs, project/env status, and a
 ;;   live command bar that auto-hides while a Transient menu is open.
 ;; - 4 views: 1:Packages, 2:Scripts, 3:Services, 4:Global.
-;; - Dired-style multi-marking (`m', `d', `u', `U', `x').
+;; - Dired-style multi-marking (`m', `d', `M-u', `M-U', `x').
 ;; - Optional bridge from `devbox generate devcontainer' to `emacs-devsy.el'.
 
 ;;; Code:
@@ -34,10 +34,10 @@ Automatically hidden while a Transient menu is open."
 
 (defcustom devbox-shell-backend 'auto
   "Preferred terminal backend for `devbox shell' and `devbox services attach'."
-  :type '(choice (const :tag "Auto (vterm -> eat -> eshell)" auto)
+  :type '(choice (const :tag "Auto (vterm -> eat -> ansi-term)" auto)
                  (const :tag "vterm" vterm)
                  (const :tag "eat" eat)
-                 (const :tag "eshell" eshell))
+                 (const :tag "ansi-term" ansi-term))
   :group 'devbox)
 
 (defface devbox-status-ok
@@ -421,12 +421,21 @@ Automatically hidden while a Transient menu is open."
         (special-mode)))
     (pop-to-buffer buf)))
 
+(declare-function devbox-integrations--package-completion-table "devbox-integrations")
+(declare-function devbox-integrations--script-completion-table "devbox-integrations")
+
 (defun devbox-ui-package-info ()
-  "Show `devbox info' for package at point."
+  "Show `devbox info' for package at point or chosen with completion metadata."
   (interactive)
-  (let* ((spec (or (tabulated-list-get-id)
-                   (read-string "Package info: ")))
-         (out (devbox-backend-run-sync (list "info" spec) devbox-ui--root))
+  (let* ((root (or devbox-ui--root (devbox-backend-find-root default-directory)))
+         (pkgs (devbox-backend-list-packages root))
+         (table (if (fboundp 'devbox-integrations--package-completion-table)
+                    (devbox-integrations--package-completion-table pkgs)
+                  (mapcar #'devbox-package-spec pkgs)))
+         (spec (or (and (memq devbox-ui--view '(packages global))
+                        (tabulated-list-get-id))
+                   (completing-read "Package info: " table nil nil)))
+         (out (devbox-backend-run-sync (list "info" spec) root))
          (buf (get-buffer-create (format "*devbox-info:%s*" spec))))
     (with-current-buffer buf
       (let ((inhibit-read-only t))
@@ -439,13 +448,16 @@ Automatically hidden while a Transient menu is open."
 (defun devbox-ui-run-script (&optional script-name)
   "Run `devbox run SCRIPT-NAME' in an async output buffer."
   (interactive)
-  (let* ((scripts (devbox-backend-list-scripts devbox-ui--root))
-         (names (mapcar #'devbox-script-name scripts))
+  (let* ((root (or devbox-ui--root (devbox-backend-find-root default-directory)))
+         (scripts (devbox-backend-list-scripts root))
+         (table (if (fboundp 'devbox-integrations--script-completion-table)
+                    (devbox-integrations--script-completion-table scripts)
+                  (mapcar #'devbox-script-name scripts)))
          (chosen (or script-name
                      (and (eq devbox-ui--view 'scripts) (tabulated-list-get-id))
-                     (completing-read "Run devbox script: " names nil nil)))
+                     (completing-read "Run devbox script: " table nil nil)))
          (buf-name (format "*devbox-run:%s*" chosen)))
-    (devbox-backend-run-async (list "run" chosen) devbox-ui--root buf-name)
+    (devbox-backend-run-async (list "run" chosen) root buf-name)
     (pop-to-buffer buf-name)))
 
 (defun devbox-ui-open-config ()
@@ -458,11 +470,13 @@ Automatically hidden while a Transient menu is open."
 
 (defun devbox-ui--open-terminal-command (command buf-name)
   "Launch COMMAND inside a terminal buffer BUF-NAME using `devbox-shell-backend'."
-  (let ((default-directory (or devbox-ui--root default-directory))
+  (let ((default-directory (or devbox-ui--root
+                               (devbox-backend-find-root default-directory)
+                               default-directory))
         (choice (pcase devbox-shell-backend
                   ('auto (cond ((fboundp 'vterm) 'vterm)
                                ((fboundp 'eat) 'eat)
-                               (t 'eshell)))
+                               (t 'ansi-term)))
                   (other other))))
     (pcase choice
       ('vterm (if (fboundp 'vterm)
@@ -472,37 +486,41 @@ Automatically hidden while a Transient menu is open."
       ('eat (if (fboundp 'eat)
                 (funcall #'eat command)
               (user-error "Package `eat' is not installed")))
-      (_ (let ((buf (get-buffer-create buf-name)))
-           (async-shell-command command buf))))))
+      (_ (ansi-term (or (executable-find "sh") "/bin/sh")
+                    (string-trim buf-name "\\*" "\\*"))
+         (process-send-string (get-buffer-process (current-buffer))
+                              (concat command "\n"))))))
 
 (defun devbox-ui-open-shell ()
   "Open an interactive `devbox shell' terminal."
   (interactive)
   (devbox-ui--open-terminal-command
-   (format "%s shell" devbox-executable) "*devbox-shell*"))
+   (format "%s shell" (shell-quote-argument devbox-executable)) "*devbox-shell*"))
 
 (defun devbox-ui-services-up-background ()
   "Start all Devbox services in background (`devbox services up -b')."
   (interactive)
-  (devbox-backend-run-async
-   '("services" "up" "-b") devbox-ui--root "*devbox-services*"
-   (lambda (_code _buf)
-     (when-let* ((buf (get-buffer devbox-ui-buffer-name)))
-       (with-current-buffer buf (devbox-ui-refresh)))))
-  (message "Starting Devbox services in background..."))
+  (let ((root (or devbox-ui--root (devbox-backend-find-root default-directory))))
+    (devbox-backend-run-async
+     '("services" "up" "-b") root "*devbox-services*"
+     (lambda (_code _buf)
+       (when-let* ((buf (get-buffer devbox-ui-buffer-name)))
+         (with-current-buffer buf (devbox-ui-refresh)))))
+    (message "Starting Devbox services in background...")))
 
 (defun devbox-ui-services-attach ()
   "Attach to the running `process-compose' TUI (`devbox services attach')."
   (interactive)
   (devbox-ui--open-terminal-command
-   (format "%s services attach" devbox-executable) "*devbox-services-tui*"))
+   (format "%s services attach" (shell-quote-argument devbox-executable)) "*devbox-services-tui*"))
 
 (defun devbox-ui-service-action (action &optional service)
   "Run `devbox services ACTION [SERVICE]'."
-  (let* ((svc (or service (and (eq devbox-ui--view 'services) (tabulated-list-get-id))))
+  (let* ((root (or devbox-ui--root (devbox-backend-find-root default-directory)))
+         (svc (or service (and (eq devbox-ui--view 'services) (tabulated-list-get-id))))
          (args (append (list "services" action) (when svc (list svc)))))
     (devbox-backend-run-async
-     args devbox-ui--root "*devbox-services*"
+     args root "*devbox-services*"
      (lambda (_code _buf)
        (when-let* ((buf (get-buffer devbox-ui-buffer-name)))
          (with-current-buffer buf (devbox-ui-refresh)))))
