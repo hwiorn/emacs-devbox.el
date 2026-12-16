@@ -85,7 +85,7 @@
     "3" #'devbox-ui-view-services
     "4" #'devbox-ui-view-global
     (kbd "TAB") #'devbox-ui-next-view
-    "gr" #'devbox-ui-refresh
+    "gr" #'devbox-ui-refresh-async
     "?" #'devbox-dispatch
     "q" #'quit-window))
 

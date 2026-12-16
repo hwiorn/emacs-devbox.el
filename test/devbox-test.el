@@ -183,5 +183,20 @@
     (should (equal out "export FOO=bar\n"))
     (should (equal (alist-get "FOO" (devbox-env-parse-shellenv out) nil nil #'string=) "bar"))))
 
+(ert-deftest devbox-test-async-services-refresh-nonblocking ()
+  "Verify `devbox-ui-refresh-async' populates Services view asynchronously."
+  (cl-letf (((symbol-function 'devbox-backend-available-p) (lambda () t))
+            ((symbol-function 'devbox-backend-run-async-capture)
+             (lambda (_args _dir cb)
+               (funcall cb 0 devbox-test--sample-services-output ""))))
+    (let ((buf (devbox-ui--ensure-buffer "/tmp")))
+      (unwind-protect
+          (with-current-buffer buf
+            (setq devbox-ui--view 'services)
+            (devbox-ui-refresh-async)
+            (should-not devbox-ui--refreshing-p)
+            (should (= (length tabulated-list-entries) 2)))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
 (provide 'devbox-test)
 ;;; devbox-test.el ends here

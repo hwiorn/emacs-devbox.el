@@ -92,6 +92,12 @@ Automatically hidden while a Transient menu is open."
 (defvar-local devbox-ui--items nil
   "Cached list of structs currently displayed in the dashboard.")
 
+(defvar-local devbox-ui--refreshing-p nil
+  "Non-nil while an asynchronous refresh is in progress.")
+
+(defvar-local devbox-ui--refresh-gen 0
+  "Monotonic counter used to discard stale async refresh responses.")
+
 (defvar devbox-ui--transient-open-p nil
   "Non-nil while a Transient popup is currently active.")
 
@@ -177,7 +183,9 @@ Automatically hidden while a Transient menu is open."
                                 (devbox-ui--tab-label "3" 'services "Services")
                                 (devbox-ui--tab-label "4" 'global "Global"))
                           " "))
-         (status (format "proj:%s  env:%s  buf-env:%s" proj devbox-environment env-state))
+         (status (format "proj:%s  env:%s  buf-env:%s%s"
+                         proj devbox-environment env-state
+                         (if devbox-ui--refreshing-p "  [refreshing...]" "")))
          (show-bar (and devbox-show-command-bar (not devbox-ui--transient-open-p))))
     (setq header-line-format
           (if show-bar
@@ -261,9 +269,77 @@ Automatically hidden while a Transient menu is open."
                           (devbox-ui--format-status (devbox-package-status pkg))))))
         items)))))
 
-(defun devbox-ui-refresh ()
-  "Refresh the current `*devbox*' dashboard view."
+(defun devbox-ui-refresh-async ()
+  "Refresh the current `*devbox*' dashboard view without blocking Emacs.
+`packages' and `scripts' parse local JSON immediately; `services' and
+`global' query the CLI asynchronously."
   (interactive)
+  (if (memq devbox-ui--view '(packages scripts))
+      (devbox-ui-refresh)
+    (let* ((buf (current-buffer))
+           (view devbox-ui--view)
+           (root devbox-ui--root)
+           (gen (cl-incf devbox-ui--refresh-gen))
+           (args (if (eq view 'services) '("services" "ls") '("global" "list"))))
+      (setq devbox-ui--refreshing-p t)
+      (setq tabulated-list-format (devbox-ui--columns-for-view view))
+      (tabulated-list-init-header)
+      (devbox-ui--update-header-line)
+      (if (not (devbox-backend-available-p))
+          (progn
+            (setq devbox-ui--refreshing-p nil
+                  devbox-ui--items nil
+                  tabulated-list-entries nil)
+            (tabulated-list-print t)
+            (devbox-ui--update-header-line))
+        (devbox-backend-run-async-capture
+         args root
+         (lambda (code stdout _stderr)
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (when (and (= devbox-ui--refresh-gen gen) (eq devbox-ui--view view))
+                 (let* ((items
+                         (when (zerop code)
+                           (if (eq view 'services)
+                               (devbox-backend-parse-services stdout)
+                             (let (res)
+                               (dolist (line (split-string stdout "\n" t))
+                                 (let ((tr (string-trim line)))
+                                   (when (string-match "\\`\\*?[ \t]*\\([A-Za-z0-9_.:+-]+\\(?:@[^ \t]+\\)?\\)\\'" tr)
+                                     (let* ((spec (match-string 1 tr))
+                                            (pair (devbox-backend--split-pkg-spec spec)))
+                                       (push (make-devbox-package
+                                              :spec spec :name (car pair)
+                                              :version (cdr pair) :scope 'global :status "Global")
+                                             res)))))
+                               (nreverse res)))))
+                        (rows
+                         (if (eq view 'services)
+                             (mapcar (lambda (svc)
+                                       (let ((name (devbox-service-name svc)))
+                                         (list name
+                                               (vector (devbox-ui--format-mark name)
+                                                       name
+                                                       (devbox-ui--format-status (devbox-service-status svc))))))
+                                     items)
+                           (mapcar (lambda (pkg)
+                                     (let ((spec (devbox-package-spec pkg)))
+                                       (list spec
+                                             (vector (devbox-ui--format-mark spec)
+                                                     (devbox-package-name pkg)
+                                                     (devbox-package-version pkg)
+                                                     (devbox-ui--format-status (devbox-package-status pkg))))))
+                                   items))))
+                   (setq devbox-ui--refreshing-p nil
+                         devbox-ui--items items
+                         tabulated-list-entries rows)
+                   (tabulated-list-print t)
+                   (devbox-ui--update-header-line)))))))))))
+
+(defun devbox-ui-refresh ()
+  "Refresh the current `*devbox*' dashboard view synchronously."
+  (interactive)
+  (setq devbox-ui--refreshing-p nil)
   (setq tabulated-list-format (devbox-ui--columns-for-view devbox-ui--view))
   (setq tabulated-list-entries (devbox-ui--entries-for-view devbox-ui--view))
   (tabulated-list-init-header)
@@ -271,10 +347,12 @@ Automatically hidden while a Transient menu is open."
   (devbox-ui--update-header-line))
 
 (defun devbox-ui-switch-view (view)
-  "Switch the `*devbox*' dashboard to VIEW."
+  "Switch the `*devbox*' dashboard to VIEW asynchronously."
   (setq devbox-ui--view view)
   (setq devbox-ui--marks nil)
-  (devbox-ui-refresh))
+  (if noninteractive
+      (devbox-ui-refresh)
+    (devbox-ui-refresh-async)))
 
 (defun devbox-ui-view-packages ()
   "Switch dashboard to Packages view."
@@ -360,7 +438,7 @@ Automatically hidden while a Transient menu is open."
   (devbox-ui--redraw-marks))
 
 (defun devbox-ui-execute-marked ()
-  "Execute flagged removals (`D') in Packages or Global view."
+  "Execute flagged removals (`D') asynchronously in Packages or Global view."
   (interactive)
   (let ((to-rm (devbox-ui--flagged-ids ?D)))
     (unless to-rm
@@ -372,11 +450,18 @@ Automatically hidden while a Transient menu is open."
       (let ((args (if (eq devbox-ui--view 'global)
                       (append '("global" "rm") to-rm)
                     (append '("rm") to-rm))))
-        (devbox-backend-run-sync args devbox-ui--root)
         (dolist (id to-rm)
           (devbox-ui--set-mark id nil))
-        (devbox-env-clear-cache)
-        (devbox-ui-refresh)))))
+        (devbox-ui--redraw-marks)
+        (message "Removing %d package(s) in background..." (length to-rm))
+        (devbox-backend-run-async
+         args devbox-ui--root "*devbox-output*"
+         (lambda (_code _buf)
+           (devbox-env-clear-cache)
+           (when-let* ((buf (get-buffer devbox-ui-buffer-name)))
+             (with-current-buffer buf
+               (if noninteractive (devbox-ui-refresh) (devbox-ui-refresh-async))))
+           (message "Removed %d package(s)" (length to-rm))))))))
 
 ;;;; Actions
 
@@ -631,7 +716,7 @@ loaded, optionally offer to open `devsy-up-transient'."
   "3" #'devbox-ui-view-services
   "4" #'devbox-ui-view-global
   "TAB" #'devbox-ui-next-view
-  "g" #'devbox-ui-refresh
+  "g" #'devbox-ui-refresh-async
   "?" #'devbox-dispatch
   "q" #'quit-window)
 

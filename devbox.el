@@ -47,7 +47,9 @@
   (interactive)
   (let ((buf (devbox-ui--ensure-buffer dir)))
     (pop-to-buffer buf)
-    (devbox-ui-refresh)))
+    (if noninteractive
+        (devbox-ui-refresh)
+      (devbox-ui-refresh-async))))
 
 ;;;###autoload
 (defun devbox-init (&optional dir)
